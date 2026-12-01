@@ -59,6 +59,7 @@ pub const PendingPrefix = enum {
     space,
     space_git,
     space_conflict,
+    space_notes,
     find_f,
     find_F,
     find_t,
@@ -148,6 +149,8 @@ pub const VimAction = union(enum) {
     git_conflict_next,
     git_conflict_prev,
     git_conflict_resolve: git_mod.ConflictChoice,
+    mt_follow_link,
+    mt_today,
     mc_add_search_matches: usize, // count from [count]Q (1 = all matches, N>1 = next N matches)
     clear_search_hl,
     message: []const u8,
@@ -1852,6 +1855,10 @@ pub const VimState = struct {
                     self.prefix = .space_conflict;
                     return .none;
                 }
+                if (ch == 'n') {
+                    self.prefix = .space_notes;
+                    return .none;
+                }
                 return switch (ch) {
                     'f' => .{ .open_minibuffer = .find_file },
                     'g' => .{ .open_minibuffer = .live_grep },
@@ -1890,6 +1897,21 @@ pub const VimState = struct {
                     'a' => .{ .git_conflict_resolve = .base },
                     '0', 'n' => .{ .git_conflict_resolve = .none },
                     'c', 'x' => .{ .open_minibuffer = .git_conflict },
+                    else => .none,
+                };
+            },
+            .space_notes => {
+                // `.mt` note bindings (`Space n ...`)
+                self.resetPending();
+                return switch (ch) {
+                    'n', 'o' => .{ .open_minibuffer = .mt_notes },
+                    'b' => .{ .open_minibuffer = .mt_backlinks },
+                    'l' => .{ .open_minibuffer = .mt_links },
+                    't' => .{ .open_minibuffer = .mt_tags },
+                    's' => .{ .open_minibuffer = .live_grep },
+                    'd' => .mt_today,
+                    'f' => .mt_follow_link,
+                    'N' => .{ .open_minibuffer = .mt_new },
                     else => .none,
                 };
             },
@@ -1934,6 +1956,10 @@ pub const VimState = struct {
                     'r' => blk: {
                         self.resetPending();
                         break :blk .lsp_references;
+                    },
+                    'f' => blk: {
+                        self.resetPending();
+                        break :blk .mt_follow_link;
                     },
                     'u' => self.enterOperator(.lowercase, key),
                     'U' => self.enterOperator(.uppercase, key),

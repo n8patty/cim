@@ -17,6 +17,11 @@ pub const MinibufferKind = enum {
     git_log, // Space Gl / :Glog
     git_commit, // Space Gc / :Gcommit
     git_conflict, // Space Gx / Space cc / :Gconflict
+    mt_notes, // Space nn / :MtNotes
+    mt_backlinks, // Space nb / :MtBacklinks
+    mt_links, // Space nl / :MtLinks
+    mt_tags, // Space nt / :MtTags
+    mt_new, // Space nN / :MtNew
     theme_picker, // M-x theme
     ex_command, // :
     search_forward, // /
@@ -57,6 +62,16 @@ pub const palette_commands = [_]CommandDef{
     .{ .name = "git-reset-hunk", .desc = "Revert git hunk under cursor (Space Gr / :Greset)" },
     .{ .name = "git-conflict", .desc = "Interactive merge conflict resolver (Space cc / :Gconflict)" },
     .{ .name = "preview-image", .desc = "Preview image under cursor via Kitty Graphics Protocol (:img / K)" },
+    .{ .name = "mt-notes", .desc = "Fuzzy switch .mt notes (Space nn / :MtNotes)" },
+    .{ .name = "mt-backlinks", .desc = "Show backlinks to current .mt note (Space nb / :MtBacklinks)" },
+    .{ .name = "mt-links", .desc = "Show outgoing links in current .mt note (Space nl / :MtLinks)" },
+    .{ .name = "mt-tags", .desc = "Browse all #tags & frontmatter tags in .mt notes (Space nt / :MtTags)" },
+    .{ .name = "mt-today", .desc = "Open or create today's daily .mt note (Space nd / :MtToday)" },
+    .{ .name = "mt-yesterday", .desc = "Open or create yesterday's daily .mt note (:MtYesterday)" },
+    .{ .name = "mt-tomorrow", .desc = "Open or create tomorrow's daily .mt note (:MtTomorrow)" },
+    .{ .name = "mt-new", .desc = "Create a new .mt note with YAML frontmatter (Space nN / :MtNew)" },
+    .{ .name = "mt-follow-link", .desc = "Follow [[link]] / ![[image]] / #tag under cursor (Enter / gf)" },
+    .{ .name = "mt-frontmatter", .desc = "Insert YAML frontmatter into current .mt note (:MtFrontmatter)" },
     .{ .name = "theme", .desc = "Switch color theme with live preview" },
     .{ .name = "quickfix-open", .desc = "Open quickfix list in minibuffer (Space q / :copen)" },
     .{ .name = "quickfix-clear", .desc = "Clear quickfix list (:cclose)" },
@@ -103,6 +118,11 @@ pub const MinibufferAction = union(enum) {
     submit_git_log: usize,
     submit_git_commit: []const u8,
     submit_git_conflict: usize,
+    submit_mt_note: usize,
+    submit_mt_backlink: usize,
+    submit_mt_link: usize,
+    submit_mt_tag: usize,
+    submit_mt_new: []const u8,
     submit_theme: []const u8,
     submit_ex: []const u8,
     submit_search: struct { query: []const u8, backward: bool },
@@ -189,6 +209,11 @@ pub const Minibuffer = struct {
             .git_log => "Git log: ",
             .git_commit => "Git commit: ",
             .git_conflict => "Conflict: ",
+            .mt_notes => "Notes (.mt): ",
+            .mt_backlinks => "Backlinks: ",
+            .mt_links => "Links: ",
+            .mt_tags => "Tags: ",
+            .mt_new => "New .mt note: ",
             .theme_picker => "Theme: ",
             .ex_command => ":",
             .search_forward => "/",
@@ -209,6 +234,10 @@ pub const Minibuffer = struct {
             .git_branches,
             .git_log,
             .git_conflict,
+            .mt_notes,
+            .mt_backlinks,
+            .mt_links,
+            .mt_tags,
             .theme_picker,
             => true,
             else => false,
@@ -309,8 +338,8 @@ pub const Minibuffer = struct {
             return .cancelled;
         }
 
-        // Send results to quickfix: Ctrl-q (in live_grep, find_file, or git_status)
-        if (key.isCtrl('q') and (self.kind == .live_grep or self.kind == .find_file or self.kind == .git_status)) {
+        // Send results to quickfix: Ctrl-q (in live_grep, find_file, git_status, .mt backlinks/tags)
+        if (key.isCtrl('q') and (self.kind == .live_grep or self.kind == .find_file or self.kind == .git_status or self.kind == .mt_backlinks or self.kind == .mt_tags)) {
             return .send_to_quickfix;
         }
 
@@ -582,6 +611,34 @@ pub const Minibuffer = struct {
                 }
                 break :blk .cancelled;
             },
+            .mt_notes => blk: {
+                if (self.candidates.items.len > 0 and self.selected < self.candidates.items.len) {
+                    break :blk .{ .submit_mt_note = self.candidates.items[self.selected].payload_idx };
+                }
+                if (self.input.items.len > 0) {
+                    break :blk .{ .submit_mt_new = self.input.items };
+                }
+                break :blk .cancelled;
+            },
+            .mt_backlinks => blk: {
+                if (self.candidates.items.len > 0 and self.selected < self.candidates.items.len) {
+                    break :blk .{ .submit_mt_backlink = self.candidates.items[self.selected].payload_idx };
+                }
+                break :blk .cancelled;
+            },
+            .mt_links => blk: {
+                if (self.candidates.items.len > 0 and self.selected < self.candidates.items.len) {
+                    break :blk .{ .submit_mt_link = self.candidates.items[self.selected].payload_idx };
+                }
+                break :blk .cancelled;
+            },
+            .mt_tags => blk: {
+                if (self.candidates.items.len > 0 and self.selected < self.candidates.items.len) {
+                    break :blk .{ .submit_mt_tag = self.candidates.items[self.selected].payload_idx };
+                }
+                break :blk .cancelled;
+            },
+            .mt_new => .{ .submit_mt_new = self.input.items },
             .theme_picker => blk: {
                 if (self.candidates.items.len > 0 and self.selected < self.candidates.items.len) {
                     break :blk .{ .submit_theme = self.candidates.items[self.selected].label };

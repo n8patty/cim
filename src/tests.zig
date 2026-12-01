@@ -15,4 +15,5 @@ comptime {
     _ = @import("grapple.zig");
     _ = @import("git.zig");
     _ = @import("kitty_gfx.zig");
+    _ = @import("mt.zig");
 }

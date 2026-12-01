@@ -210,6 +210,7 @@ pub const LspClient = struct {
             .javascript => "javascript",
             .typescript => "typescript",
             .markdown => "markdown",
+            .mt => "mt",
             .json => "json",
             .toml => "toml",
             .vim => "vim",

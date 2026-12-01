@@ -375,9 +375,29 @@ fn appendTransmitAndDisplay(
     }
 }
 
-/// Extract an image path from a line around `byte_col` (Markdown `![alt](path.png)`, quoted `"path.png"`, or bare token).
+/// Extract an image path from a line around `byte_col` (`.mt` `![[img.png|width]]`,
+/// Markdown `![alt](path.png)`, quoted `"path.png"`, or bare token).
 pub fn extractImagePathInLine(line: []const u8, byte_col: usize) ?[]const u8 {
     if (line.len == 0) return null;
+
+    // 0. Embedded image link `![[path.png]]` or `![[path.png|300]]`
+    {
+        var search_from: usize = 0;
+        var first_obs: ?[]const u8 = null;
+        while (std.mem.indexOfPos(u8, line, search_from, "![[")) |start| {
+            const p_start = start + 3;
+            const p_end = std.mem.indexOfPos(u8, line, p_start, "]]") orelse break;
+            const inner = line[p_start..p_end];
+            const path_part = if (std.mem.indexOfScalar(u8, inner, '|')) |bar| inner[0..bar] else inner;
+            const trimmed = std.mem.trim(u8, path_part, " \t");
+            if (detectFormatFromPath(trimmed) != null) {
+                if (byte_col >= start and byte_col <= p_end + 2) return trimmed;
+                if (first_obs == null) first_obs = trimmed;
+            }
+            search_from = p_end + 2;
+        }
+        if (first_obs) |obs| return obs;
+    }
 
     // 1. Markdown image `![...](path)` anywhere on line (preferring one containing byte_col)
     var search_from: usize = 0;

@@ -21,6 +21,7 @@ const oil_mod = @import("oil.zig");
 const grapple_mod = @import("grapple.zig");
 const git_mod = @import("git.zig");
 const kitty_gfx = @import("kitty_gfx.zig");
+const mt_mod = @import("mt.zig");
 
 pub const BufferSlot = struct {
     buf: Buffer,
@@ -110,6 +111,11 @@ pub const Editor = struct {
     grapple: grapple_mod.GrappleList,
     git: git_mod.GitRepo,
     conflict_menu_block: ?usize = null,
+    mt_store: mt_mod.NoteStore,
+    mt_backlinks: std.ArrayList(mt_mod.BacklinkHit) = .empty,
+    mt_links: std.ArrayList(mt_mod.OutgoingLinkHit) = .empty,
+    mt_tags: std.ArrayList(mt_mod.TagHit) = .empty,
+    current_backlink_count: usize = 0,
 
     // Search state (Neovim-style regex + hlsearch + interactive :s/.../.../c)
     last_search: std.ArrayList(u8) = .empty,
@@ -169,6 +175,7 @@ pub const Editor = struct {
         const rend = try Renderer.init(allocator, rows, cols);
         const grap = try grapple_mod.GrappleList.init(allocator, io, cwd_path, home_dir);
         const git_repo = try git_mod.GitRepo.init(allocator, io, cwd_path);
+        const mt_store = try mt_mod.NoteStore.init(allocator, io, cwd_path);
 
         var ed = Editor{
             .allocator = allocator,
@@ -186,6 +193,7 @@ pub const Editor = struct {
             .lsp = lsp_mod.LspClient.init(allocator, io),
             .grapple = grap,
             .git = git_repo,
+            .mt_store = mt_store,
         };
 
         // Start with one empty scratch buffer (replaced if user passes a file arg)
@@ -197,6 +205,11 @@ pub const Editor = struct {
         self.saveCurrentGrappleCursor();
         self.grapple.deinit();
         self.git.deinit();
+        self.clearMtLists();
+        self.mt_backlinks.deinit(self.allocator);
+        self.mt_links.deinit(self.allocator);
+        self.mt_tags.deinit(self.allocator);
+        self.mt_store.deinit();
         self.lsp.deinit();
         for (self.buffers.items) |*slot| slot.deinit(self.allocator);
         self.buffers.deinit(self.allocator);
@@ -340,6 +353,9 @@ pub const Editor = struct {
                 } else |_| {
                     self.allocator.free(cwd_rel);
                 }
+                if (try self.mt_store.resolveAsset(raw_path, base_dir)) |v_asset| {
+                    break :blk v_asset;
+                }
             }
             return false;
         };
@@ -459,6 +475,7 @@ pub const Editor = struct {
                     self.vim.use_tabs = (slot.hl.lang_id == .go);
                     self.jumpToLineCol(target_line, target_col);
                     self.updateWindowTitle();
+                    self.refreshCurrentBacklinkCount();
                     return;
                 }
             }
@@ -515,6 +532,7 @@ pub const Editor = struct {
         self.jumpToLineCol(target_line, target_col);
         self.updateWindowTitle();
         self.refreshBufferGitBase(self.currentSlot());
+        self.refreshCurrentBacklinkCount();
 
         // Auto-start LSP server if supported and not yet running for this language
         self.ensureLspForCurrent() catch {};
@@ -735,6 +753,9 @@ pub const Editor = struct {
         if (self.git.isRepo()) {
             self.git.refreshStatus();
             self.refreshBufferGitBase(slot);
+        }
+        if (slot.hl.lang_id == .mt) {
+            self.refreshCurrentBacklinkCount();
         }
 
         const suffix: []const u8 = if (did_imports and did_format)
@@ -1172,9 +1193,46 @@ pub const Editor = struct {
         self.clearCompletions();
 
         const slot = self.currentSlot();
-        // Replace word prefix before cursor
         var start = self.vim.cursor;
-        while (start > 0 and vim_mod.isWordChar(slot.buf.byteAt(start - 1))) start -= 1;
+        if (slot.hl.lang_id == .mt) {
+            // Check if completing inside `[[...` or `#...`
+            const row = slot.buf.byteToLine(self.vim.cursor);
+            const ls = slot.buf.lineStart(row);
+            var scan = self.vim.cursor;
+            var found_mt = false;
+            while (scan > ls) {
+                const c = slot.buf.byteAt(scan - 1);
+                if (c == ']' or c == '\n') break;
+                if (c == '[' and scan >= ls + 2 and slot.buf.byteAt(scan - 2) == '[') {
+                    start = scan;
+                    found_mt = true;
+                    break;
+                }
+                if (c == '#' and (scan == ls + 1 or slot.buf.byteAt(scan - 2) == ' ' or slot.buf.byteAt(scan - 2) == '\t')) {
+                    // Only treat as tag if there's no whitespace between `#` and cursor
+                    var all_tag = true;
+                    var k = scan;
+                    while (k < self.vim.cursor) : (k += 1) {
+                        if (!mt_mod.isTagChar(slot.buf.byteAt(k))) {
+                            all_tag = false;
+                            break;
+                        }
+                    }
+                    if (all_tag) {
+                        start = scan;
+                        found_mt = true;
+                        break;
+                    }
+                }
+                scan -= 1;
+            }
+            if (!found_mt) {
+                while (start > 0 and vim_mod.isWordChar(slot.buf.byteAt(start - 1))) start -= 1;
+            }
+        } else {
+            // Replace word prefix before cursor
+            while (start > 0 and vim_mod.isWordChar(slot.buf.byteAt(start - 1))) start -= 1;
+        }
         if (self.vim.cursor > start) {
             try slot.buf.delete(start, self.vim.cursor - start, self.vim.cursor);
         }
@@ -1284,6 +1342,9 @@ pub const Editor = struct {
                 }
             },
             .lsp_completion => {
+                if (slot.hl.lang_id == .mt and try self.tryMtCompletion()) {
+                    return;
+                }
                 if (self.lsp.isRunning()) {
                     if (slot.abs_path) |ap| {
                         const pt = slot.buf.byteToPoint(self.vim.cursor);
@@ -1382,6 +1443,8 @@ pub const Editor = struct {
                         defer self.allocator.free(target);
                         try self.openFile(target, null, null);
                     }
+                } else if (slot.hl.lang_id == .mt) {
+                    _ = try self.mtFollowLink(true);
                 }
             },
             .oil_toggle_hidden => {
@@ -1418,6 +1481,12 @@ pub const Editor = struct {
             .git_conflict_next => try self.jumpGitConflict(true),
             .git_conflict_prev => try self.jumpGitConflict(false),
             .git_conflict_resolve => |choice| try self.resolveConflictAtCursor(choice),
+            .mt_follow_link => {
+                if (!try self.mtFollowLink(false)) {
+                    self.setMessage(false, "No [[link]], ![[image]], or #tag under cursor", .{});
+                }
+            },
+            .mt_today => try self.mtOpenDaily(0),
             .mc_add_search_matches => |req_count| {
                 try self.spawnSearchMulticursors(req_count);
             },
@@ -1899,6 +1968,412 @@ pub const Editor = struct {
     }
 
     // -------------------------------------------------------------------------
+    // `.mt` Plain-Text Note Engine (Frontmatter, Backlinks, Image Links, Tags)
+    // -------------------------------------------------------------------------
+
+    fn clearMtLists(self: *Editor) void {
+        for (self.mt_backlinks.items) |*b| b.deinit(self.allocator);
+        self.mt_backlinks.clearRetainingCapacity();
+        for (self.mt_links.items) |*l| l.deinit(self.allocator);
+        self.mt_links.clearRetainingCapacity();
+        for (self.mt_tags.items) |*t| t.deinit(self.allocator);
+        self.mt_tags.clearRetainingCapacity();
+    }
+
+    fn ensureMtStoreForCurrentBuffer(self: *Editor) void {
+        const slot = self.currentSlot();
+        const ap = slot.abs_path orelse return;
+        if (!mt_mod.isNotePath(ap)) return;
+        const root = self.mt_store.root;
+        const inside_root = std.mem.startsWith(u8, ap, root) and
+            (ap.len == root.len or ap[root.len] == '/');
+        if (!inside_root) {
+            const dir = std.fs.path.dirname(ap) orelse return;
+            const new_s = mt_mod.NoteStore.init(self.allocator, self.io, dir) catch return;
+            self.mt_store.deinit();
+            self.mt_store = new_s;
+        }
+    }
+
+    fn refreshCurrentBacklinkCount(self: *Editor) void {
+        const slot = self.currentSlot();
+        if (slot.oil != null or slot.hl.lang_id != .mt) {
+            self.current_backlink_count = 0;
+            return;
+        }
+        const ap = slot.abs_path orelse {
+            self.current_backlink_count = 0;
+            return;
+        };
+        self.ensureMtStoreForCurrentBuffer();
+        self.mt_store.refresh() catch {
+            self.current_backlink_count = 0;
+            return;
+        };
+        for (self.mt_backlinks.items) |*b| b.deinit(self.allocator);
+        self.mt_backlinks.clearRetainingCapacity();
+        self.mt_store.findBacklinks(ap, &self.mt_backlinks) catch {
+            self.current_backlink_count = 0;
+            return;
+        };
+        self.current_backlink_count = self.mt_backlinks.items.len;
+    }
+
+    fn mtFollowTarget(self: *Editor, target: []const u8, section: ?[]const u8, is_image: bool, preview_images: bool) !bool {
+        const slot = self.currentSlot();
+        const cur_dir = if (slot.abs_path) |ap| std.fs.path.dirname(ap) else self.cwd_path;
+        self.ensureMtStoreForCurrentBuffer();
+
+        if (is_image or kitty_gfx.detectFormatFromPath(target) != null) {
+            if (preview_images) {
+                if (try self.previewImagePath(target)) {
+                    self.setMessage(false, "Image: {s} (Esc/any key to dismiss)", .{target});
+                    return true;
+                }
+            }
+            if (try self.mt_store.resolveAsset(target, cur_dir)) |asset_path| {
+                defer self.allocator.free(asset_path);
+                if (preview_images) {
+                    if (try self.previewImagePath(asset_path)) {
+                        self.setMessage(false, "Image: {s}", .{target});
+                        return true;
+                    }
+                }
+                try self.openFile(asset_path, null, null);
+                return true;
+            }
+            self.setMessage(true, "Image not found: {s}", .{target});
+            return true;
+        }
+
+        // Same-file section anchor: `[[#Section]]`
+        if (target.len == 0) {
+            if (section) |sec| {
+                if (try mt_mod.findSectionLine(self.allocator, &slot.buf, sec)) |lnum| {
+                    try self.pushJump(self.active_buf, self.vim.cursor);
+                    self.jumpToLineCol(lnum, 1);
+                    self.centerViewport();
+                    return true;
+                }
+                self.setMessage(true, "Section not found: #{s}", .{sec});
+                return true;
+            }
+            return false;
+        }
+
+        try self.mt_store.refresh();
+        if (self.mt_store.resolveNote(target)) |note| {
+            const abs_copy = try self.allocator.dupe(u8, note.abs_path);
+            defer self.allocator.free(abs_copy);
+            try self.openFile(abs_copy, null, null);
+            if (section) |sec| {
+                if (try mt_mod.findSectionLine(self.allocator, &self.currentSlot().buf, sec)) |lnum| {
+                    self.jumpToLineCol(lnum, 1);
+                    self.centerViewport();
+                } else {
+                    self.setMessage(false, "Opened {s} (section #{s} not found)", .{ target, sec });
+                }
+            }
+            return true;
+        }
+
+        if (cur_dir) |cd| {
+            const rel_try = try std.fs.path.resolve(self.allocator, &.{ cd, target });
+            defer self.allocator.free(rel_try);
+            if (std.Io.Dir.cwd().access(self.io, rel_try, .{})) |_| {
+                try self.openFile(rel_try, null, null);
+                return true;
+            } else |_| {}
+        }
+
+        // Not found -> create a new `.mt` note with YAML frontmatter
+        const created_path = try self.mt_store.createNote(target, null, null);
+        defer self.allocator.free(created_path);
+        try self.openFile(created_path, null, null);
+        self.setMessage(false, "Created .mt note: {s}", .{std.fs.path.basename(created_path)});
+        return true;
+    }
+
+    fn mtFollowLink(self: *Editor, preview_images: bool) !bool {
+        const slot = self.currentSlot();
+        const pt = slot.buf.byteToPoint(self.vim.cursor);
+        const line_bytes = try slot.buf.lineSlice(pt.row, &self.line_scratch);
+        const link_opt = try mt_mod.extractLinkAtCol(self.allocator, line_bytes, pt.col);
+        if (link_opt == null) return false;
+        const lnk = link_opt.?;
+        const target_copy = try self.allocator.dupe(u8, lnk.target);
+        defer self.allocator.free(target_copy);
+        const section_copy: ?[]u8 = if (lnk.section) |s| try self.allocator.dupe(u8, s) else null;
+        defer if (section_copy) |s| self.allocator.free(s);
+
+        switch (lnk.kind) {
+            .image_embed => return try self.mtFollowTarget(target_copy, null, true, preview_images),
+            .wikilink => return try self.mtFollowTarget(target_copy, section_copy, false, preview_images),
+            .tag => {
+                try self.openMinibuffer(.mt_tags);
+                try self.minibuffer.input.appendSlice(self.allocator, target_copy);
+                self.minibuffer.cursor = self.minibuffer.input.items.len;
+                try self.refreshMinibufferCandidates();
+                return true;
+            },
+        }
+    }
+
+    fn mtOpenDaily(self: *Editor, day_offset: i64) !void {
+        self.ensureMtStoreForCurrentBuffer();
+        var dbuf: [16]u8 = undefined;
+        const date_str = mt_mod.formatDateOffset(self.io, day_offset, &dbuf);
+        var subdir: ?[]const u8 = null;
+        for ([_][]const u8{ "dailies", "daily", "journal" }) |cand| {
+            const p = try std.fs.path.join(self.allocator, &.{ self.mt_store.root, cand });
+            defer self.allocator.free(p);
+            if (std.Io.Dir.openDirAbsolute(self.io, p, .{})) |d| {
+                d.close(self.io);
+                subdir = cand;
+                break;
+            } else |_| {}
+        }
+        const note_path = try self.mt_store.createNote(date_str, subdir, null);
+        defer self.allocator.free(note_path);
+        try self.openFile(note_path, null, null);
+        self.setMessage(false, "Daily note: {s}.mt", .{date_str});
+    }
+
+    fn mtEnsureFrontmatter(self: *Editor) !void {
+        const slot = self.currentSlot();
+        const text = try slot.buf.toOwnedSlice(self.allocator);
+        defer self.allocator.free(text);
+        var fm = try mt_mod.parseFrontmatter(self.allocator, text);
+        defer fm.deinit(self.allocator);
+        if (fm.has_frontmatter) {
+            self.setMessage(false, "Frontmatter already present (lines 1..{d})", .{fm.end_line + 1});
+            return;
+        }
+        const base = if (slot.abs_path) |ap| mt_mod.stripNoteExt(std.fs.path.basename(ap)) else "untitled";
+        const slug = try mt_mod.slugify(self.allocator, base);
+        defer self.allocator.free(slug);
+        const header = try std.fmt.allocPrint(
+            self.allocator,
+            "---\nid: {s}\ntitle: {s}\naliases: []\ntags: []\n---\n\n",
+            .{ slug, base },
+        );
+        defer self.allocator.free(header);
+        slot.buf.beginUndoGroup();
+        try slot.buf.insert(0, header, self.vim.cursor);
+        self.vim.cursor += header.len;
+        self.vim.clampCursor(&slot.buf);
+        self.setMessage(false, "Inserted YAML frontmatter (id: {s})", .{slug});
+    }
+
+    fn mtLinkSelection(self: *Editor, create_new: bool, arg: []const u8, vis_range: ?regex_mod.LineRange) !void {
+        const slot = self.currentSlot();
+        var start_off: usize = 0;
+        var end_off: usize = 0;
+        if (vis_range) |vr| {
+            start_off = slot.buf.lineStart(vr.start_line);
+            end_off = slot.buf.lineEnd(vr.end_line);
+        } else {
+            var s = self.vim.cursor;
+            while (s > 0 and vim_mod.isWordChar(slot.buf.byteAt(s - 1))) s -= 1;
+            var e = self.vim.cursor;
+            while (e < slot.buf.len() and vim_mod.isWordChar(slot.buf.byteAt(e))) e += 1;
+            if (e <= s) {
+                self.setMessage(true, "No text selected or word under cursor", .{});
+                return;
+            }
+            start_off = s;
+            end_off = e;
+        }
+        const orig_len = end_off - start_off;
+        const orig_buf = try self.allocator.alloc(u8, orig_len);
+        defer self.allocator.free(orig_buf);
+        for (0..orig_len) |i| orig_buf[i] = slot.buf.byteAt(start_off + i);
+        const label = std.mem.trim(u8, orig_buf, " \t\r\n");
+        if (label.len == 0) {
+            self.setMessage(true, "Selection is empty", .{});
+            return;
+        }
+
+        const raw_target = if (arg.len > 0) arg else label;
+        const slug = try mt_mod.slugify(self.allocator, raw_target);
+        defer self.allocator.free(slug);
+
+        if (create_new) {
+            self.ensureMtStoreForCurrentBuffer();
+            const created = try self.mt_store.createNote(raw_target, null, null);
+            self.allocator.free(created);
+        }
+
+        const replacement = if (std.mem.eql(u8, slug, label))
+            try std.fmt.allocPrint(self.allocator, "[[{s}]]", .{slug})
+        else
+            try std.fmt.allocPrint(self.allocator, "[[{s}|{s}]]", .{ slug, label });
+        defer self.allocator.free(replacement);
+
+        slot.buf.beginUndoGroup();
+        try slot.buf.delete(start_off, orig_len, self.vim.cursor);
+        try slot.buf.insert(start_off, replacement, start_off);
+        self.vim.cursor = start_off + replacement.len;
+        self.vim.clampCursor(&slot.buf);
+        self.setMessage(false, "{s} {s}", .{
+            if (create_new) "Created & linked" else "Linked",
+            replacement,
+        });
+    }
+
+    fn mtExtractNote(self: *Editor, title: []const u8, vis_range: ?regex_mod.LineRange) !void {
+        if (title.len == 0) {
+            self.setMessage(true, "Usage: :MtExtract <title>", .{});
+            return;
+        }
+        self.ensureMtStoreForCurrentBuffer();
+        const slot = self.currentSlot();
+        const cur_row = slot.buf.byteToLine(self.vim.cursor);
+        const start_line = if (vis_range) |vr| vr.start_line else cur_row;
+        const end_line = if (vis_range) |vr| vr.end_line else cur_row;
+        const start_off = slot.buf.lineStart(start_line);
+        const end_off = slot.buf.lineEnd(end_line);
+        const body_len = end_off - start_off;
+        const body = try self.allocator.alloc(u8, body_len);
+        defer self.allocator.free(body);
+        for (0..body_len) |i| body[i] = slot.buf.byteAt(start_off + i);
+
+        const created_path = try self.mt_store.createNote(title, null, body);
+        defer self.allocator.free(created_path);
+        const slug = try mt_mod.slugify(self.allocator, title);
+        defer self.allocator.free(slug);
+        const link = try std.fmt.allocPrint(self.allocator, "[[{s}]]", .{slug});
+        defer self.allocator.free(link);
+
+        slot.buf.beginUndoGroup();
+        try slot.buf.delete(start_off, body_len, self.vim.cursor);
+        try slot.buf.insert(start_off, link, start_off);
+        self.vim.cursor = start_off;
+        self.vim.clampCursor(&slot.buf);
+        self.setMessage(false, "Extracted to {s}.mt -> {s}", .{ slug, link });
+    }
+
+    fn mtRenameCurrent(self: *Editor, new_name: []const u8) !void {
+        if (new_name.len == 0) {
+            self.setMessage(true, "Usage: :MtRename <new-name>", .{});
+            return;
+        }
+        const slot = self.currentSlot();
+        const ap_orig = slot.abs_path orelse {
+            self.setMessage(true, "Buffer has no file on disk", .{});
+            return;
+        };
+        if (!mt_mod.isNotePath(ap_orig)) {
+            self.setMessage(true, ":MtRename only applies to .mt notes", .{});
+            return;
+        }
+        if (slot.buf.dirty) try self.saveCurrentBuffer();
+        const old_ap = try self.allocator.dupe(u8, ap_orig);
+        defer self.allocator.free(old_ap);
+
+        self.ensureMtStoreForCurrentBuffer();
+        const res = self.mt_store.renameNoteAndUpdateLinks(old_ap, new_name) catch |err| {
+            self.setMessage(true, "MtRename failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer self.allocator.free(res.new_abs);
+
+        const cur_slot = self.currentSlot();
+        if (cur_slot.abs_path) |p| self.allocator.free(p);
+        cur_slot.abs_path = try self.allocator.dupe(u8, res.new_abs);
+        if (cur_slot.uri) |u| self.allocator.free(u);
+        cur_slot.uri = try lsp_mod.pathToUri(self.allocator, res.new_abs);
+        try cur_slot.buf.setFilePath(res.new_abs);
+        self.updateWindowTitle();
+        self.refreshCurrentBacklinkCount();
+        self.setMessage(false, "Renamed -> {s} ({d} backlink file(s) updated)", .{
+            std.fs.path.basename(res.new_abs),
+            res.updated_files,
+        });
+    }
+
+    /// Insert-mode `C-n` completion for `[[links]]` and `#tags` inside `.mt` notes.
+    fn tryMtCompletion(self: *Editor) !bool {
+        const slot = self.currentSlot();
+        const row = slot.buf.byteToLine(self.vim.cursor);
+        const ls = slot.buf.lineStart(row);
+        const line_bytes = try slot.buf.lineSlice(row, &self.line_scratch);
+        const col = @min(self.vim.cursor - ls, line_bytes.len);
+        const before = line_bytes[0..col];
+        const after = line_bytes[col..];
+
+        // 1. Check for open `[[...` before cursor
+        if (std.mem.lastIndexOf(u8, before, "[[")) |open_idx| {
+            const inside = before[open_idx + 2 ..];
+            if (std.mem.indexOf(u8, inside, "]]") == null) {
+                self.ensureMtStoreForCurrentBuffer();
+                self.mt_store.refresh() catch {};
+                self.clearCompletions();
+                const already_closed = std.mem.startsWith(u8, after, "]]");
+                for (self.mt_store.notes.items) |n| {
+                    const match_stem = fff.fuzzyScore(inside, n.stem) != null;
+                    const match_title = fff.fuzzyScore(inside, n.title) != null;
+                    if (!match_stem and !match_title) continue;
+                    const ins = if (already_closed)
+                        try self.allocator.dupe(u8, n.stem)
+                    else
+                        try std.fmt.allocPrint(self.allocator, "{s}]]", .{n.stem});
+                    try self.completions.append(self.allocator, .{
+                        .label = try self.allocator.dupe(u8, n.stem),
+                        .insert_text = ins,
+                        .detail = try self.allocator.dupe(u8, if (n.title.len > 0) n.title else n.rel_path),
+                    });
+                    if (self.completions.items.len >= 32) break;
+                }
+                if (self.completions.items.len > 0) {
+                    self.comp_active = true;
+                    self.comp_selected = 0;
+                    return true;
+                }
+            }
+        }
+
+        // 2. Check for `#tag` prefix before cursor
+        var scan = col;
+        while (scan > 0 and mt_mod.isTagChar(before[scan - 1])) scan -= 1;
+        if (scan > 0 and before[scan - 1] == '#') {
+            const hash_idx = scan - 1;
+            const prev_ok = (hash_idx == 0 or before[hash_idx - 1] == ' ' or before[hash_idx - 1] == '\t');
+            if (prev_ok) {
+                const prefix = before[scan..col];
+                self.ensureMtStoreForCurrentBuffer();
+                for (self.mt_tags.items) |*t| t.deinit(self.allocator);
+                self.mt_tags.clearRetainingCapacity();
+                self.mt_store.findAllTagHits(&self.mt_tags) catch {};
+                self.clearCompletions();
+                for (self.mt_tags.items) |hit| {
+                    if (fff.fuzzyScore(prefix, hit.tag) == null) continue;
+                    var dup = false;
+                    for (self.completions.items) |existing| {
+                        if (std.mem.eql(u8, existing.insert_text, hit.tag)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    try self.completions.append(self.allocator, .{
+                        .label = try std.fmt.allocPrint(self.allocator, "#{s}", .{hit.tag}),
+                        .insert_text = try self.allocator.dupe(u8, hit.tag),
+                        .detail = try self.allocator.dupe(u8, ".mt tag"),
+                    });
+                    if (self.completions.items.len >= 32) break;
+                }
+                if (self.completions.items.len > 0) {
+                    self.comp_active = true;
+                    self.comp_selected = 0;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
     // Emacs-style Minibuffer Integration (fff + Palette + Theme + Ex + Search)
     // -------------------------------------------------------------------------
 
@@ -1935,6 +2410,26 @@ pub const Editor = struct {
                     break;
                 }
             }
+        } else if (kind == .mt_notes) {
+            self.ensureMtStoreForCurrentBuffer();
+            self.mt_store.refresh() catch {};
+        } else if (kind == .mt_backlinks) {
+            self.ensureMtStoreForCurrentBuffer();
+            for (self.mt_backlinks.items) |*b| b.deinit(self.allocator);
+            self.mt_backlinks.clearRetainingCapacity();
+            if (self.currentSlot().abs_path) |ap| {
+                self.mt_store.findBacklinks(ap, &self.mt_backlinks) catch {};
+                self.current_backlink_count = self.mt_backlinks.items.len;
+            }
+        } else if (kind == .mt_links) {
+            for (self.mt_links.items) |*l| l.deinit(self.allocator);
+            self.mt_links.clearRetainingCapacity();
+            try mt_mod.collectOutgoingLinks(self.allocator, &self.currentSlot().buf, &self.mt_links);
+        } else if (kind == .mt_tags) {
+            self.ensureMtStoreForCurrentBuffer();
+            for (self.mt_tags.items) |*t| t.deinit(self.allocator);
+            self.mt_tags.clearRetainingCapacity();
+            self.mt_store.findAllTagHits(&self.mt_tags) catch {};
         }
         self.minibuffer.open(kind);
         if (kind == .theme_picker) {
@@ -2161,6 +2656,130 @@ pub const Editor = struct {
                 }
             },
             .git_commit => {},
+            .mt_notes => {
+                self.minibuffer.clearCandidates();
+                const q = self.minibuffer.input.items;
+                for (self.mt_store.notes.items, 0..) |n, idx| {
+                    var matched = fff.fuzzyScore(q, n.rel_path) != null or
+                        fff.fuzzyScore(q, n.title) != null or
+                        fff.fuzzyScore(q, n.id) != null;
+                    if (!matched) {
+                        for (n.aliases.items) |al| {
+                            if (fff.fuzzyScore(q, al) != null) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        for (n.tags.items) |tg| {
+                            if (fff.fuzzyScore(q, tg) != null) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched) {
+                        var dbuf: [160]u8 = undefined;
+                        var dlen: usize = 0;
+                        if (n.title.len > 0 and !std.mem.eql(u8, n.title, n.stem)) {
+                            const w = std.fmt.bufPrint(dbuf[dlen..], "{s}", .{n.title}) catch "";
+                            dlen += w.len;
+                        }
+                        if (n.tags.items.len > 0 and dlen + 4 < dbuf.len) {
+                            if (dlen > 0) {
+                                const sep = std.fmt.bufPrint(dbuf[dlen..], "  ", .{}) catch "";
+                                dlen += sep.len;
+                            }
+                            for (n.tags.items, 0..) |tg, ti| {
+                                const w = std.fmt.bufPrint(dbuf[dlen..], "{s}#{s}", .{ if (ti > 0) " " else "", tg }) catch break;
+                                dlen += w.len;
+                            }
+                        }
+                        try self.minibuffer.candidates.append(self.allocator, .{
+                            .label = try self.allocator.dupe(u8, n.rel_path),
+                            .detail = try self.allocator.dupe(u8, dbuf[0..dlen]),
+                            .badge = .{ 'm', 't' },
+                            .payload_idx = idx,
+                        });
+                    }
+                }
+                self.minibuffer.total_matched = @intCast(self.minibuffer.candidates.items.len);
+                self.minibuffer.total_indexed = @intCast(self.mt_store.notes.items.len);
+            },
+            .mt_backlinks => {
+                self.minibuffer.clearCandidates();
+                const q = self.minibuffer.input.items;
+                for (self.mt_backlinks.items, 0..) |b, idx| {
+                    var lbuf: [320]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbuf, "{s}:{d}", .{ b.source_rel, b.line_1 }) catch b.source_rel;
+                    if (fff.fuzzyScore(q, lbl) != null or fff.fuzzyScore(q, b.snippet) != null) {
+                        try self.minibuffer.candidates.append(self.allocator, .{
+                            .label = try self.allocator.dupe(u8, lbl),
+                            .detail = try self.allocator.dupe(u8, b.snippet),
+                            .badge = .{ '<', '-' },
+                            .line = b.line_1,
+                            .col = b.col_1,
+                            .payload_idx = idx,
+                        });
+                    }
+                }
+                self.minibuffer.total_matched = @intCast(self.minibuffer.candidates.items.len);
+                self.minibuffer.total_indexed = @intCast(self.mt_backlinks.items.len);
+            },
+            .mt_links => {
+                self.minibuffer.clearCandidates();
+                const q = self.minibuffer.input.items;
+                for (self.mt_links.items, 0..) |l, idx| {
+                    const disp = if (l.target.len > 0) l.target else (l.section orelse "");
+                    const alias_s = l.alias orelse "";
+                    if (fff.fuzzyScore(q, disp) != null or fff.fuzzyScore(q, alias_s) != null) {
+                        var dbuf: [160]u8 = undefined;
+                        const det = if (l.section) |s|
+                            (std.fmt.bufPrint(&dbuf, "L{d}  #{s}", .{ l.line_1, s }) catch "")
+                        else if (l.alias) |a|
+                            (std.fmt.bufPrint(&dbuf, "L{d}  {s}", .{ l.line_1, a }) catch "")
+                        else
+                            (std.fmt.bufPrint(&dbuf, "L{d}", .{l.line_1}) catch "");
+                        const badge: [2]u8 = switch (l.kind) {
+                            .image_embed => .{ '!', '[' },
+                            .wikilink => .{ '[', ']' },
+                            .tag => .{ '#', ' ' },
+                        };
+                        try self.minibuffer.candidates.append(self.allocator, .{
+                            .label = try self.allocator.dupe(u8, disp),
+                            .detail = try self.allocator.dupe(u8, det),
+                            .badge = badge,
+                            .line = l.line_1,
+                            .col = l.col_1,
+                            .payload_idx = idx,
+                        });
+                    }
+                }
+                self.minibuffer.total_matched = @intCast(self.minibuffer.candidates.items.len);
+                self.minibuffer.total_indexed = @intCast(self.mt_links.items.len);
+            },
+            .mt_tags => {
+                self.minibuffer.clearCandidates();
+                const q_raw = self.minibuffer.input.items;
+                const q = if (q_raw.len > 0 and q_raw[0] == '#') q_raw[1..] else q_raw;
+                for (self.mt_tags.items, 0..) |th, idx| {
+                    if (fff.fuzzyScore(q, th.tag) != null or fff.fuzzyScore(q, th.rel_path) != null or fff.fuzzyScore(q, th.snippet) != null) {
+                        var lbuf: [320]u8 = undefined;
+                        const lbl = std.fmt.bufPrint(&lbuf, "#{s}  {s}:{d}", .{ th.tag, th.rel_path, th.line_1 }) catch th.tag;
+                        try self.minibuffer.candidates.append(self.allocator, .{
+                            .label = try self.allocator.dupe(u8, lbl),
+                            .detail = try self.allocator.dupe(u8, th.snippet),
+                            .badge = .{ '#', ' ' },
+                            .line = th.line_1,
+                            .payload_idx = idx,
+                        });
+                    }
+                }
+                self.minibuffer.total_matched = @intCast(self.minibuffer.candidates.items.len);
+                self.minibuffer.total_indexed = @intCast(self.mt_tags.items.len);
+            },
+            .mt_new => {},
             .search_forward => {
                 if (self.minibuffer.input.items.len > 0) {
                     self.performSearch(self.minibuffer.input.items, false, false, true);
@@ -2231,6 +2850,24 @@ pub const Editor = struct {
                             try self.quickfix.addEntry(e.abs_path, 1, 1, e.fileState().badge(), kind);
                         }
                     }
+                } else if (self.minibuffer.kind == .mt_backlinks) {
+                    self.quickfix.clear();
+                    try self.quickfix.setTitle("MT Backlinks");
+                    for (self.minibuffer.candidates.items) |c| {
+                        if (c.payload_idx < self.mt_backlinks.items.len) {
+                            const b = self.mt_backlinks.items[c.payload_idx];
+                            try self.quickfix.addEntry(b.source_abs, b.line_1, b.col_1, b.snippet, .info);
+                        }
+                    }
+                } else if (self.minibuffer.kind == .mt_tags) {
+                    self.quickfix.clear();
+                    try self.quickfix.setTitle("MT Tags");
+                    for (self.minibuffer.candidates.items) |c| {
+                        if (c.payload_idx < self.mt_tags.items.len) {
+                            const th = self.mt_tags.items[c.payload_idx];
+                            try self.quickfix.addEntry(th.abs_path, th.line_1, 1, th.snippet, .info);
+                        }
+                    }
                 }
                 if (self.quickfix.entries.items.len > 0) {
                     try self.openMinibuffer(.quickfix);
@@ -2265,6 +2902,7 @@ pub const Editor = struct {
                     self.vim.use_tabs = (self.currentSlot().hl.lang_id == .go);
                     self.vim.clampCursor(&self.currentSlot().buf);
                     self.updateWindowTitle();
+                    self.refreshCurrentBacklinkCount();
                 }
             },
             .submit_grapple => |g_idx| {
@@ -2431,6 +3069,57 @@ pub const Editor = struct {
                     }
                 }
             },
+            .submit_mt_note => |n_idx| {
+                self.minibuffer.close();
+                if (n_idx < self.mt_store.notes.items.len) {
+                    const path = try self.allocator.dupe(u8, self.mt_store.notes.items[n_idx].abs_path);
+                    defer self.allocator.free(path);
+                    try self.openFile(path, null, null);
+                }
+            },
+            .submit_mt_backlink => |b_idx| {
+                self.minibuffer.close();
+                if (b_idx < self.mt_backlinks.items.len) {
+                    const b = self.mt_backlinks.items[b_idx];
+                    const path = try self.allocator.dupe(u8, b.source_abs);
+                    defer self.allocator.free(path);
+                    try self.openFile(path, b.line_1, b.col_1);
+                }
+            },
+            .submit_mt_link => |l_idx| {
+                self.minibuffer.close();
+                if (l_idx < self.mt_links.items.len) {
+                    const l = self.mt_links.items[l_idx];
+                    const tgt = try self.allocator.dupe(u8, l.target);
+                    defer self.allocator.free(tgt);
+                    const sec: ?[]u8 = if (l.section) |s| try self.allocator.dupe(u8, s) else null;
+                    defer if (sec) |s| self.allocator.free(s);
+                    _ = try self.mtFollowTarget(tgt, sec, l.kind == .image_embed, true);
+                }
+            },
+            .submit_mt_tag => |t_idx| {
+                self.minibuffer.close();
+                if (t_idx < self.mt_tags.items.len) {
+                    const th = self.mt_tags.items[t_idx];
+                    const path = try self.allocator.dupe(u8, th.abs_path);
+                    defer self.allocator.free(path);
+                    try self.openFile(path, th.line_1, 1);
+                }
+            },
+            .submit_mt_new => |raw_title| {
+                const title = try self.allocator.dupe(u8, std.mem.trim(u8, raw_title, " \t\r\n"));
+                defer self.allocator.free(title);
+                self.minibuffer.close();
+                if (title.len == 0) {
+                    self.setMessage(true, "New .mt note cancelled: empty title", .{});
+                    return;
+                }
+                self.ensureMtStoreForCurrentBuffer();
+                const created = try self.mt_store.createNote(title, null, null);
+                defer self.allocator.free(created);
+                try self.openFile(created, null, null);
+                self.setMessage(false, "Opened .mt note: {s}", .{std.fs.path.basename(created)});
+            },
             .submit_theme => |tname| {
                 const name = try self.allocator.dupe(u8, tname);
                 defer self.allocator.free(name);
@@ -2509,6 +3198,28 @@ pub const Editor = struct {
             if (!try self.tryPreviewImageUnderCursor()) {
                 self.setMessage(true, "No image path found on current line (try :img <path>)", .{});
             }
+        } else if (std.mem.eql(u8, name, "mt-notes")) {
+            try self.openMinibuffer(.mt_notes);
+        } else if (std.mem.eql(u8, name, "mt-backlinks")) {
+            try self.openMinibuffer(.mt_backlinks);
+        } else if (std.mem.eql(u8, name, "mt-links")) {
+            try self.openMinibuffer(.mt_links);
+        } else if (std.mem.eql(u8, name, "mt-tags")) {
+            try self.openMinibuffer(.mt_tags);
+        } else if (std.mem.eql(u8, name, "mt-today")) {
+            try self.mtOpenDaily(0);
+        } else if (std.mem.eql(u8, name, "mt-yesterday")) {
+            try self.mtOpenDaily(-1);
+        } else if (std.mem.eql(u8, name, "mt-tomorrow")) {
+            try self.mtOpenDaily(1);
+        } else if (std.mem.eql(u8, name, "mt-new")) {
+            try self.openMinibuffer(.mt_new);
+        } else if (std.mem.eql(u8, name, "mt-follow-link")) {
+            if (!try self.mtFollowLink(true)) {
+                self.setMessage(false, "No [[link]], ![[image]], or #tag under cursor", .{});
+            }
+        } else if (std.mem.eql(u8, name, "mt-frontmatter")) {
+            try self.mtEnsureFrontmatter();
         } else if (std.mem.eql(u8, name, "theme")) {
             try self.openMinibuffer(.theme_picker);
         } else if (std.mem.eql(u8, name, "quickfix-open")) {
@@ -2573,13 +3284,13 @@ pub const Editor = struct {
         } else |_| {}
 
         // Vim/Neovim substitution: `:s/pat/repl/flags`, `:%s/...`, `:'<,'>s/...`, `:1,10s/...`
+        const vis_range: ?regex_mod.LineRange = if (self.vim.last_visual_start_line) |vs| .{
+            .start_line = vs,
+            .end_line = self.vim.last_visual_end_line orelse vs,
+        } else null;
         {
             const slot = self.currentSlot();
             const cur_line = slot.buf.byteToLine(self.vim.cursor);
-            const vis_range: ?regex_mod.LineRange = if (self.vim.last_visual_start_line) |vs| .{
-                .start_line = vs,
-                .end_line = self.vim.last_visual_end_line orelse vs,
-            } else null;
             if (try regex_mod.parseSubstitute(self.allocator, trimmed, cur_line, slot.buf.lineCount(), vis_range)) |spec_val| {
                 var spec = spec_val;
                 defer spec.deinit(self.allocator);
@@ -2592,9 +3303,15 @@ pub const Editor = struct {
             self.vim.last_visual_end_line = null;
         }
 
-        var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+        // Strip optional visual range prefix (`'<,'>`) for range-aware commands like `:MtExtract`
+        const cmd_str = if (std.mem.startsWith(u8, trimmed, "'<,'>"))
+            std.mem.trimStart(u8, trimmed[5..], " \t")
+        else
+            trimmed;
+
+        var it = std.mem.tokenizeAny(u8, cmd_str, " \t");
         const cmd = it.next() orelse return;
-        const arg = std.mem.trimStart(u8, trimmed[cmd.len..], " \t");
+        const arg = std.mem.trimStart(u8, cmd_str[cmd.len..], " \t");
 
         if (std.mem.eql(u8, cmd, "q")) {
             try self.handleVimAction(.quit);
@@ -2703,6 +3420,116 @@ pub const Editor = struct {
             try self.openMinibuffer(.git_conflict);
         } else if (std.mem.eql(u8, cmd, "Greset")) {
             try self.resetCurrentHunk();
+        } else if (std.mem.eql(u8, cmd, "MtNotes") or std.mem.eql(u8, cmd, "MtSwitch")) {
+            try self.openMinibuffer(.mt_notes);
+            if (arg.len > 0) {
+                try self.minibuffer.input.appendSlice(self.allocator, arg);
+                self.minibuffer.cursor = self.minibuffer.input.items.len;
+                try self.refreshMinibufferCandidates();
+            }
+        } else if (std.mem.eql(u8, cmd, "MtBacklinks")) {
+            try self.openMinibuffer(.mt_backlinks);
+        } else if (std.mem.eql(u8, cmd, "MtLinks")) {
+            try self.openMinibuffer(.mt_links);
+        } else if (std.mem.eql(u8, cmd, "MtTags")) {
+            try self.openMinibuffer(.mt_tags);
+            if (arg.len > 0) {
+                try self.minibuffer.input.appendSlice(self.allocator, arg);
+                self.minibuffer.cursor = self.minibuffer.input.items.len;
+                try self.refreshMinibufferCandidates();
+            }
+        } else if (std.mem.eql(u8, cmd, "MtSearch")) {
+            try self.openMinibuffer(.live_grep);
+            if (arg.len > 0) {
+                try self.minibuffer.input.appendSlice(self.allocator, arg);
+                self.minibuffer.cursor = self.minibuffer.input.items.len;
+                try self.refreshMinibufferCandidates();
+            }
+        } else if (std.mem.eql(u8, cmd, "MtFollow")) {
+            if (!try self.mtFollowLink(true)) {
+                self.setMessage(false, "No [[link]], ![[image]], or #tag under cursor", .{});
+            }
+        } else if (std.mem.eql(u8, cmd, "MtNew")) {
+            if (arg.len > 0) {
+                self.ensureMtStoreForCurrentBuffer();
+                const created = try self.mt_store.createNote(arg, null, null);
+                defer self.allocator.free(created);
+                try self.openFile(created, null, null);
+                self.setMessage(false, "Opened .mt note: {s}", .{std.fs.path.basename(created)});
+            } else {
+                try self.openMinibuffer(.mt_new);
+            }
+        } else if (std.mem.eql(u8, cmd, "MtToday")) {
+            const offset: i64 = if (arg.len > 0) (std.fmt.parseInt(i64, arg, 10) catch 0) else 0;
+            try self.mtOpenDaily(offset);
+        } else if (std.mem.eql(u8, cmd, "MtYesterday")) {
+            try self.mtOpenDaily(-1);
+        } else if (std.mem.eql(u8, cmd, "MtTomorrow")) {
+            try self.mtOpenDaily(1);
+        } else if (std.mem.eql(u8, cmd, "MtDailies")) {
+            try self.openMinibuffer(.mt_notes);
+            try self.minibuffer.input.appendSlice(self.allocator, "20");
+            self.minibuffer.cursor = self.minibuffer.input.items.len;
+            try self.refreshMinibufferCandidates();
+        } else if (std.mem.eql(u8, cmd, "MtFrontmatter")) {
+            try self.mtEnsureFrontmatter();
+        } else if (std.mem.eql(u8, cmd, "MtLink")) {
+            try self.mtLinkSelection(false, arg, vis_range);
+        } else if (std.mem.eql(u8, cmd, "MtLinkNew")) {
+            try self.mtLinkSelection(true, arg, vis_range);
+        } else if (std.mem.eql(u8, cmd, "MtExtract")) {
+            try self.mtExtractNote(arg, vis_range);
+        } else if (std.mem.eql(u8, cmd, "MtRename")) {
+            try self.mtRenameCurrent(arg);
+        } else if (std.mem.eql(u8, cmd, "mt") or std.mem.eql(u8, cmd, "Mt")) {
+            var sub_it = std.mem.tokenizeAny(u8, arg, " \t");
+            const sub = sub_it.next() orelse "notes";
+            const sub_arg = if (arg.len > sub.len) std.mem.trimStart(u8, arg[sub.len..], " \t") else "";
+            if (std.mem.eql(u8, sub, "notes") or std.mem.eql(u8, sub, "switch") or std.mem.eql(u8, sub, "open")) {
+                try self.openMinibuffer(.mt_notes);
+            } else if (std.mem.eql(u8, sub, "backlinks")) {
+                try self.openMinibuffer(.mt_backlinks);
+            } else if (std.mem.eql(u8, sub, "links")) {
+                try self.openMinibuffer(.mt_links);
+            } else if (std.mem.eql(u8, sub, "tags")) {
+                try self.openMinibuffer(.mt_tags);
+                if (sub_arg.len > 0) {
+                    try self.minibuffer.input.appendSlice(self.allocator, sub_arg);
+                    self.minibuffer.cursor = self.minibuffer.input.items.len;
+                    try self.refreshMinibufferCandidates();
+                }
+            } else if (std.mem.eql(u8, sub, "search")) {
+                try self.openMinibuffer(.live_grep);
+            } else if (std.mem.eql(u8, sub, "today")) {
+                try self.mtOpenDaily(0);
+            } else if (std.mem.eql(u8, sub, "yesterday")) {
+                try self.mtOpenDaily(-1);
+            } else if (std.mem.eql(u8, sub, "tomorrow")) {
+                try self.mtOpenDaily(1);
+            } else if (std.mem.eql(u8, sub, "new")) {
+                if (sub_arg.len > 0) {
+                    self.ensureMtStoreForCurrentBuffer();
+                    const created = try self.mt_store.createNote(sub_arg, null, null);
+                    defer self.allocator.free(created);
+                    try self.openFile(created, null, null);
+                } else {
+                    try self.openMinibuffer(.mt_new);
+                }
+            } else if (std.mem.eql(u8, sub, "follow")) {
+                _ = try self.mtFollowLink(true);
+            } else if (std.mem.eql(u8, sub, "frontmatter")) {
+                try self.mtEnsureFrontmatter();
+            } else if (std.mem.eql(u8, sub, "link")) {
+                try self.mtLinkSelection(false, sub_arg, vis_range);
+            } else if (std.mem.eql(u8, sub, "link_new")) {
+                try self.mtLinkSelection(true, sub_arg, vis_range);
+            } else if (std.mem.eql(u8, sub, "extract")) {
+                try self.mtExtractNote(sub_arg, vis_range);
+            } else if (std.mem.eql(u8, sub, "rename")) {
+                try self.mtRenameCurrent(sub_arg);
+            } else {
+                self.setMessage(true, "Usage: :mt [notes|backlinks|links|tags|search|new|today|yesterday|tomorrow|follow|frontmatter|link|link_new|extract|rename]", .{});
+            }
         } else if (std.mem.eql(u8, cmd, "bn") or std.mem.eql(u8, cmd, "bnext")) {
             self.saveCurrentGrappleCursor();
             if (self.buffers.items.len > 1) self.vim.clearExtraCursors(false);
@@ -2711,6 +3538,7 @@ pub const Editor = struct {
             self.vim.cursor = self.currentSlot().cursor;
             self.vim.use_tabs = (self.currentSlot().hl.lang_id == .go);
             self.updateWindowTitle();
+            self.refreshCurrentBacklinkCount();
         } else if (std.mem.eql(u8, cmd, "bp") or std.mem.eql(u8, cmd, "bprev")) {
             self.saveCurrentGrappleCursor();
             if (self.buffers.items.len > 1) self.vim.clearExtraCursors(false);
@@ -2719,6 +3547,7 @@ pub const Editor = struct {
             self.vim.cursor = self.currentSlot().cursor;
             self.vim.use_tabs = (self.currentSlot().hl.lang_id == .go);
             self.updateWindowTitle();
+            self.refreshCurrentBacklinkCount();
         } else if (std.mem.eql(u8, cmd, "theme") or std.mem.eql(u8, cmd, "colorscheme")) {
             if (arg.len == 0) {
                 try self.openMinibuffer(.theme_picker);
@@ -3897,6 +4726,17 @@ pub const Editor = struct {
             });
         }
 
+        // Backlinks badge for `.mt` notes (e.g. `←3`)
+        if (slot.oil == null and slot.hl.lang_id == .mt) {
+            var blbuf: [32]u8 = undefined;
+            const blstr = std.fmt.bufPrint(&blbuf, "  ←{d}", .{self.current_backlink_count}) catch "";
+            c = self.renderer.drawText(row, c, cols, blstr, .{
+                .fg = if (self.current_backlink_count > 0) t.syn_type else t.status_dim_fg,
+                .bg = t.status_bg,
+                .attrs = .{ .bold = self.current_backlink_count > 0 },
+            });
+        }
+
         // Diagnostics count for current buffer
         var errs: usize = 0;
         var warns: usize = 0;
@@ -4002,6 +4842,19 @@ pub const Editor = struct {
                         self.renderer.setCell(sr, col, cand.badge[0], .{ .fg = qfg, .bg = bg, .attrs = .{ .bold = true } });
                         col += 2;
                     }
+                } else if (mb.kind == .mt_notes or mb.kind == .mt_backlinks or mb.kind == .mt_links or mb.kind == .mt_tags) {
+                    const bfg = switch (mb.kind) {
+                        .mt_notes => t.syn_type,
+                        .mt_backlinks => t.syn_function,
+                        .mt_links => if (cand.badge[0] == '!') t.syn_string else t.syn_function,
+                        .mt_tags => t.syn_constant,
+                        else => t.minibuffer_prompt,
+                    };
+                    self.renderer.setCell(sr, col, cand.badge[0], .{ .fg = bfg, .bg = bg, .attrs = .{ .bold = true } });
+                    if (cand.badge[1] != ' ') {
+                        self.renderer.setCell(sr, col + 1, cand.badge[1], .{ .fg = bfg, .bg = bg, .attrs = .{ .bold = true } });
+                    }
+                    col += 3;
                 } else if (cand.badge[0] != ' ' or cand.badge[1] != ' ') {
                     const is_conf = cand.badge[0] == 'U' or cand.badge[1] == 'U';
                     const bfg = if (is_conf)
@@ -4073,6 +4926,14 @@ pub const Editor = struct {
                 " 0 conflicts in buffer · C-g cancel "
             else
                 (std.fmt.bufPrint(&cbuf, " {d} conflict(s) · Enter jump · C-g cancel ", .{self.currentSlot().git_conflicts.items.len}) catch ""),
+            .mt_notes => std.fmt.bufPrint(&cbuf, " {d}/{d} .mt notes · Enter open/create · C-g cancel ", .{ mb.total_matched, mb.total_indexed }) catch "",
+            .mt_backlinks => if (self.mt_backlinks.items.len == 0)
+                " 0 backlinks to this note · C-g cancel "
+            else
+                (std.fmt.bufPrint(&cbuf, " {d}/{d} backlinks · C-q qf · C-g cancel ", .{ mb.total_matched, mb.total_indexed }) catch ""),
+            .mt_links => std.fmt.bufPrint(&cbuf, " {d}/{d} links · Enter follow · C-g cancel ", .{ mb.total_matched, mb.total_indexed }) catch "",
+            .mt_tags => std.fmt.bufPrint(&cbuf, " {d}/{d} tag hits · C-q qf · C-g cancel ", .{ mb.total_matched, mb.total_indexed }) catch "",
+            .mt_new => " Enter to create <slug>.mt with frontmatter · C-g cancel ",
             .theme_picker => " live preview · Enter apply · C-g revert ",
             else => " C-n/C-p nav · C-g cancel ",
         };

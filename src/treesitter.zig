@@ -195,6 +195,7 @@ pub const LanguageId = enum {
     c,
     lua,
     markdown,
+    mt,
     vim,
     rust,
     python,
@@ -210,6 +211,7 @@ pub const LanguageId = enum {
         if (std.mem.eql(u8, ext, ".c") or std.mem.eql(u8, ext, ".h")) return .c;
         if (std.mem.eql(u8, ext, ".lua")) return .lua;
         if (std.mem.eql(u8, ext, ".md") or std.mem.eql(u8, ext, ".markdown")) return .markdown;
+        if (std.ascii.eqlIgnoreCase(ext, ".mt")) return .mt;
         if (std.mem.eql(u8, ext, ".vim")) return .vim;
         if (std.mem.eql(u8, ext, ".rs")) return .rust;
         if (std.mem.eql(u8, ext, ".py")) return .python;
@@ -223,7 +225,7 @@ pub const LanguageId = enum {
 
     pub fn tsName(self: LanguageId) ?[]const u8 {
         return switch (self) {
-            .none, .toml => null,
+            .none, .toml, .mt => null,
             .zig => "zig",
             .c => "c",
             .lua => "lua",
@@ -245,6 +247,7 @@ pub const LanguageId = enum {
             .c => "c",
             .lua => "lua",
             .markdown => "markdown",
+            .mt => "mt",
             .vim => "vim",
             .rust => "rust",
             .python => "python",
@@ -713,6 +716,10 @@ fn lexicalFallbackHighlight(
     end_byte: usize,
     out: *std.ArrayList(HighlightSpan),
 ) !void {
+    if (lang == .mt) {
+        try highlightMt(allocator, buf, start_byte, end_byte, out);
+        return;
+    }
     const is_hash_comment = (lang == .python or lang == .toml);
     var pos = start_byte;
     while (pos < end_byte) {
@@ -784,6 +791,152 @@ fn lexicalFallbackHighlight(
         }
 
         pos += 1;
+    }
+}
+
+/// Dedicated syntax highlighter for `.mt` plain-text notes:
+/// YAML frontmatter (`--- ... ---`), wikilinks/backlinks (`[[target|alias]]`),
+/// image links (`![[img.png]]`), and `#tags`.
+fn highlightMt(
+    allocator: Allocator,
+    buf: *const Buffer,
+    start_byte: usize,
+    end_byte: usize,
+    out: *std.ArrayList(HighlightSpan),
+) !void {
+    const total_lines = buf.lineCount();
+    if (total_lines == 0) return;
+
+    // Detect YAML frontmatter line range `[0 .. fm_end_line]`
+    var fm_end_line: ?usize = null;
+    {
+        var l0_end = buf.lineEnd(0);
+        if (l0_end > 0 and buf.byteAt(l0_end - 1) == '\r') l0_end -= 1;
+        if (l0_end == 3 and buf.byteAt(0) == '-' and buf.byteAt(1) == '-' and buf.byteAt(2) == '-') {
+            var r: usize = 1;
+            const scan_cap = @min(total_lines, 128);
+            while (r < scan_cap) : (r += 1) {
+                const ls = buf.lineStart(r);
+                var le = buf.lineEnd(r);
+                if (le > ls and buf.byteAt(le - 1) == '\r') le -= 1;
+                if (le - ls == 3 and
+                    ((buf.byteAt(ls) == '-' and buf.byteAt(ls + 1) == '-' and buf.byteAt(ls + 2) == '-') or
+                    (buf.byteAt(ls) == '.' and buf.byteAt(ls + 1) == '.' and buf.byteAt(ls + 2) == '.')))
+                {
+                    fm_end_line = r;
+                    break;
+                }
+            }
+        }
+    }
+
+    const first_line = buf.byteToLine(start_byte);
+    const last_line = buf.byteToLine(if (end_byte > start_byte) end_byte - 1 else start_byte);
+
+    var line_idx = first_line;
+    while (line_idx <= last_line and line_idx < total_lines) : (line_idx += 1) {
+        const ls = buf.lineStart(line_idx);
+        const le = buf.lineEnd(line_idx);
+        if (ls >= le) continue;
+
+        // 1. Inside YAML frontmatter
+        if (fm_end_line) |fme| {
+            if (line_idx == 0 or line_idx == fme) {
+                try out.append(allocator, .{ .start_byte = ls, .end_byte = le, .group = .comment });
+                continue;
+            }
+            if (line_idx < fme) {
+                // Find key: value
+                var p = ls;
+                while (p < le and (buf.byteAt(p) == ' ' or buf.byteAt(p) == '\t')) : (p += 1) {}
+                if (p < le and buf.byteAt(p) == '#') {
+                    try out.append(allocator, .{ .start_byte = p, .end_byte = le, .group = .comment });
+                    continue;
+                }
+                if (p + 1 < le and buf.byteAt(p) == '-' and buf.byteAt(p + 1) == ' ') {
+                    try out.append(allocator, .{ .start_byte = p, .end_byte = p + 1, .group = .operator });
+                    if (p + 2 < le) {
+                        try out.append(allocator, .{ .start_byte = p + 2, .end_byte = le, .group = .string });
+                    }
+                    continue;
+                }
+                var colon: ?usize = null;
+                var scan = p;
+                while (scan < le) : (scan += 1) {
+                    if (buf.byteAt(scan) == ':') {
+                        colon = scan;
+                        break;
+                    }
+                }
+                if (colon) |col_pos| {
+                    try out.append(allocator, .{ .start_byte = p, .end_byte = col_pos, .group = .property });
+                    try out.append(allocator, .{ .start_byte = col_pos, .end_byte = col_pos + 1, .group = .operator });
+                    var vstart = col_pos + 1;
+                    while (vstart < le and (buf.byteAt(vstart) == ' ' or buf.byteAt(vstart) == '\t')) : (vstart += 1) {}
+                    if (vstart < le) {
+                        try out.append(allocator, .{ .start_byte = vstart, .end_byte = le, .group = .string });
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 2. Plain-text inline scan: ONLY `![[image]]`, `[[backlink|alias]]`, and `#tag` (no markdown formatting/preview)
+        var p = ls;
+        while (p < le) {
+            const c = buf.byteAt(p);
+
+            // Embedded image link `![[...]]`
+            if (c == '!' and p + 2 < le and buf.byteAt(p + 1) == '[' and buf.byteAt(p + 2) == '[') {
+                var e = p + 3;
+                while (e + 1 < le and !(buf.byteAt(e) == ']' and buf.byteAt(e + 1) == ']')) : (e += 1) {}
+                if (e + 1 < le) {
+                    try out.append(allocator, .{ .start_byte = p, .end_byte = p + 3, .group = .operator });
+                    try out.append(allocator, .{ .start_byte = p + 3, .end_byte = e, .group = .tag });
+                    try out.append(allocator, .{ .start_byte = e, .end_byte = e + 2, .group = .operator });
+                    p = e + 2;
+                    continue;
+                }
+            }
+
+            // Wikilink / backlink `[[target#section|alias]]`
+            if (c == '[' and p + 1 < le and buf.byteAt(p + 1) == '[') {
+                var e = p + 2;
+                var bar: ?usize = null;
+                while (e + 1 < le and !(buf.byteAt(e) == ']' and buf.byteAt(e + 1) == ']')) : (e += 1) {
+                    if (buf.byteAt(e) == '|' and bar == null) bar = e;
+                }
+                if (e + 1 < le) {
+                    try out.append(allocator, .{ .start_byte = p, .end_byte = p + 2, .group = .operator });
+                    if (bar) |bp| {
+                        try out.append(allocator, .{ .start_byte = p + 2, .end_byte = bp, .group = .function });
+                        try out.append(allocator, .{ .start_byte = bp, .end_byte = bp + 1, .group = .operator });
+                        try out.append(allocator, .{ .start_byte = bp + 1, .end_byte = e, .group = .string });
+                    } else {
+                        try out.append(allocator, .{ .start_byte = p + 2, .end_byte = e, .group = .function });
+                    }
+                    try out.append(allocator, .{ .start_byte = e, .end_byte = e + 2, .group = .operator });
+                    p = e + 2;
+                    continue;
+                }
+            }
+
+            // Inline `#tag`
+            if (c == '#' and (p == ls or buf.byteAt(p - 1) == ' ' or buf.byteAt(p - 1) == '\t' or buf.byteAt(p - 1) == ',')) {
+                var e = p + 1;
+                while (e < le) : (e += 1) {
+                    const tc = buf.byteAt(e);
+                    if (!(std.ascii.isAlphanumeric(tc) or tc == '_' or tc == '-' or tc == '/')) break;
+                }
+                if (e > p + 1 and !std.ascii.isDigit(buf.byteAt(p + 1))) {
+                    try out.append(allocator, .{ .start_byte = p, .end_byte = e, .group = .attribute });
+                    p = e;
+                    continue;
+                }
+            }
+
+            p += 1;
+        }
     }
 }
 
