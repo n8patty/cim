@@ -51,3 +51,14 @@ zig build test
 | **Themes** | `:theme nord`, `:theme tokyo-night`, `:theme catppuccin-mocha`, `:theme gruvbox-dark`, `:theme kanagawa`, `:theme nord-light`, or `M-x theme` |
 | **Options** | `:set rnu` / `:set relativenumber` / `:set nornu` / `:set rnu!` / `M-x toggle-relative-numbers` / `--rnu` (hybrid relative line numbers), `:set [no]formatonsave` |
 | **System Clipboard** | `"+y` (OSC 52 copy) |
+
+## License
+
+cim is released under the [MIT License](LICENSE). Code under `vendor/` belongs to its respective authors and keeps its own license:
+
+| Directory | Project | License |
+|---|---|---|
+| `vendor/tree-sitter` | [tree-sitter](https://github.com/tree-sitter/tree-sitter) | [MIT](vendor/tree-sitter/LICENSE) |
+| `vendor/tree-sitter-go` | [tree-sitter-go](https://github.com/tree-sitter/tree-sitter-go) | [MIT](vendor/tree-sitter-go/LICENSE) |
+| `vendor/tree-sitter-zig` | [tree-sitter-zig](https://github.com/tree-sitter-grammars/tree-sitter-zig) | [MIT](vendor/tree-sitter-zig/LICENSE) |
+| `vendor/fff` | [fff](https://github.com/dmtrKovalenko/fff) | [MIT](vendor/fff/LICENSE) |
